@@ -290,6 +290,7 @@ const historyList = $("#history-list");
 let historyFault = "";
 let history = readInitialHistory();
 let drawing = false;
+let historyPresentationPending = false;
 let selectedAward = awardById.get(latestActiveEntry()?.award) || awards[0];
 
 function latestActiveEntry() {
@@ -491,7 +492,7 @@ function renderAwardTabs() {
     button.addEventListener("click", () => {
       if (drawing || selectedAward === award) return;
       selectedAward = award;
-      clearPresentation();
+      restoreAwardResults(award);
       renderControls();
     });
     const name = document.createElement("span");
@@ -520,7 +521,7 @@ async function revealWinner(award) {
   renderHistory();
   renderControls();
   if (!winners.length) {
-    clearPresentation();
+    restoreAwardResults(award);
     renderControls();
     announce(award.name + "已抽完");
     return;
@@ -536,11 +537,11 @@ function updateScrollButton() {
   moreResults.textContent = end ? "返回顶部" : "向下查看";
 }
 
-function showRound(award, numbers, time, round) {
+function showRound(award, numbers, time, round, scope = "round") {
   presentedRound = Object.freeze({
-    award: award.id, name: award.name, time, round,
+    award: award.id, name: award.name, time, round, scope,
     numbers: Object.freeze([...numbers].sort((a, b) => a - b)),
-    key: JSON.stringify([award.id, time, round, numbers]),
+    key: JSON.stringify([award.id, time, round, numbers, scope]),
   });
   saveImageButton.disabled = drawing;
   saveImageButton.textContent = "保存图片";
@@ -558,20 +559,43 @@ function showRound(award, numbers, time, round) {
   updateScrollButton();
   const counts = countAwards(history);
   const complete = awards.every((prize) => counts.get(prize.id) === prize.quota);
-  setPhase("result", "已揭晓", complete ? "一至六等奖已全部揭晓" : award.name + " · 本轮 " + numbers.length + " 个");
+  setPhase("result", "已揭晓", complete ? "一至六等奖已全部揭晓" : award.name +
+    (scope === "award" ? " · 已抽出 " : " · 本轮 ") + numbers.length + " 个");
+}
+
+function restoreAwardResults(award = selectedAward) {
+  const entries = history.filter((entry) => entry.award === award.id);
+  if (!entries.length) {
+    clearPresentation();
+    return;
+  }
+  const latest = entries[entries.length - 1];
+  const singleRound = entries.every((entry) => entry.round === latest.round && entry.time === latest.time);
+  useStill(motion.winner, true);
+  showRound(award, entries.map((entry) => entry.number), latest.time,
+    singleRound ? latest.round : undefined, singleRound ? "round" : "award");
 }
 
 function restoreLatestRound() {
-  const latest = latestActiveEntry();
-  if (!latest) {
-    useStill(idlePoster);
-    return;
+  restoreAwardResults();
+}
+
+function syncSavedResults() {
+  try {
+    const saved = readHistory();
+    const changed = JSON.stringify(saved) !== JSON.stringify(history);
+    history = saved;
+    if (changed) historyPresentationPending = true;
+    if (!history.length) preparedResultImage = null;
+    if (!drawing && (historyPresentationPending || (result.hidden && history.some((entry) => entry.award === selectedAward.id)))) {
+      restoreAwardResults();
+      historyPresentationPending = false;
+    }
+    if (changed) renderHistory();
+  } catch (error) {
+    reportHistoryFailure(error);
   }
-  const numbers = history.filter((entry) => entry.award === latest.award &&
-    (latest.round ? entry.round === latest.round : !entry.round && entry.time === latest.time))
-    .map((entry) => entry.number);
-  useStill(motion.winner, true);
-  showRound(awardById.get(latest.award), numbers, latest.time, latest.round);
+  renderControls();
 }
 
 moreResults.addEventListener("click", () => {
@@ -612,14 +636,11 @@ resetDialog.addEventListener("close", async () => {
 });
 window.addEventListener("storage", (event) => {
   if (event.key !== storageKey && event.key !== null) return;
-  try {
-    history = readHistory();
-    if (!drawing) clearPresentation();
-  } catch (error) {
-    reportHistoryFailure(error);
-  }
-  renderHistory();
-  renderControls();
+  syncSavedResults();
+});
+window.addEventListener("pageshow", (event) => { if (event.persisted && !drawing) syncSavedResults(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && !drawing) syncSavedResults();
 });
 
 const motion = JSON.parse($("#motion-data").textContent);
@@ -718,6 +739,7 @@ async function draw() {
     announce("本轮未揭晓。" + historyFault);
   } finally {
     drawing = false;
+    if (historyPresentationPending) syncSavedResults();
     renderControls();
     if (!drawButton.disabled && document.activeElement === document.body) drawButton.focus({ preventScroll: true });
   }
@@ -1134,7 +1156,7 @@ function renderResultImage(round) {
   context.fillStyle = "#cfbf9f";
   context.font = '400 30px "PingFang SC", "Microsoft YaHei", "Songti SC", "Noto Serif SC", sans-serif';
   context.textAlign = "right";
-  context.fillText("开奖时间（北京时间）", width - margin, 108);
+  context.fillText(round.scope === "award" ? "最近开奖时间（北京时间）" : "开奖时间（北京时间）", width - margin, 108);
   context.fillText(imageTimeFormat.format(new Date(round.time)), width - margin, 156);
   context.textAlign = "left";
   context.fillStyle = "#ffebc1";
@@ -1143,7 +1165,7 @@ function renderResultImage(round) {
   const titleWidth = context.measureText(round.name).width;
   context.fillStyle = "#d5c29e";
   context.font = '400 32px "PingFang SC", "Microsoft YaHei", "Songti SC", "Noto Serif SC", sans-serif';
-  context.fillText("本轮 " + round.numbers.length + " 个中奖号码", margin + titleWidth + 32, 252);
+  context.fillText((round.scope === "award" ? "本档累计 " : "本轮 ") + round.numbers.length + " 个中奖号码", margin + titleWidth + 32, 252);
   context.beginPath();
   context.moveTo(margin, 289);
   context.lineTo(width - margin, 289);
